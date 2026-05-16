@@ -26,7 +26,7 @@ def fake_smolvla() -> Any:
     Hierarchy::
 
         policy.vlm.model.vision_model.encoder.layers[0..1].self_attn
-        policy.vlm.model.text_model.layers[0].self_attn
+        policy.vlm.model.text_model.encoder.layers[0].self_attn
         policy._action_expert
 
     Skips the test cleanly if torch is not available.
@@ -75,7 +75,10 @@ def fake_smolvla() -> Any:
             self.model = _VLMInner()
 
         def forward(self, x: Any) -> Any:
-            return self.model.vision_model(x)
+            # Run both towers so hooks for either tree fire during tests.
+            v = self.model.vision_model(x)
+            _ = self.model.text_model(x)
+            return v
 
     class _SmolVLA(nn.Module):
         def __init__(self) -> None:
