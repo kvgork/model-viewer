@@ -1,0 +1,32 @@
+# Pixi
+.pixi/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+build/
+dist/
+*.whl
+
+# Node (web-src)
+node_modules/
+web-src/dist/
+
+# Project artifacts
+.agent-state/
+.model-viewer-archive/
+*.ndjson
+*.ndjson.gz
+*.pt
+*.safetensors
+
+# Editor
+.vscode/
+.idea/
+*.swp
+.DS_Store
