@@ -763,7 +763,7 @@ packages:
 - pypi: ./
   name: model-viewer
   version: 0.1.0
-  sha256: ef6ccb08d7fcab2c15e79e21a81407b59458a9dd76ef6db890a09f1d3890ca74
+  sha256: f2535c3afc881e7b4652063247d451efde12689be81720d342f8218165fbe8a2
   requires_dist:
   - fastapi>=0.110
   - numpy>=1.24

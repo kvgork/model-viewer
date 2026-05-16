@@ -57,9 +57,6 @@ path = "src/model_viewer/_version.py"
 [tool.hatch.build.targets.wheel]
 packages = ["src/model_viewer"]
 
-[tool.hatch.build.targets.wheel.force-include]
-"src/model_viewer/web/static" = "model_viewer/web/static"
-
 [tool.hatch.build.targets.sdist]
 include = ["src/", "README.md", "LICENSE", "pyproject.toml", "plans/"]
 exclude = ["web-src/node_modules", ".pixi/", ".agent-state/"]
