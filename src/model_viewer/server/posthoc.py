@@ -8,6 +8,7 @@ Two entry points:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -22,23 +23,14 @@ _log = get_logger("model_viewer.server.posthoc")
 
 
 def _load_checkpoint(path: Path) -> Any:
-    """Best-effort checkpoint loader.
-
-    Accepts:
-        - a torch.save'd nn.Module
-        - a state-dict-only file → returns None (caller must supply a model class)
-    """
+    """Best-effort checkpoint loader."""
     import torch
 
     return torch.load(path, map_location="cpu", weights_only=False)
 
 
 def _build_input(model: Any, input_shape: list[int] | None) -> Any:
-    """Build a random input tensor for the model.
-
-    Heuristic: if input_shape is given, use it; otherwise inspect the first
-    Linear/Conv2d module to infer (B=1, in_features) / (B=1, C, 32, 32).
-    """
+    """Build a random input tensor for the model."""
     import torch
     from torch import nn
 
@@ -93,23 +85,33 @@ async def drive_posthoc(
 
     insp = Inspector(obj, watch=used_watch, sink=sinks or None, phase=Phase.POSTHOC)
     insp.attach()
+    matched = insp.matched_paths()
     published = 0
     try:
         with torch.no_grad():
             for _ in range(max(1, n_snapshots)):
                 _ = obj(inputs)
-                snap = insp.step()
+                snap = await insp.astep()
                 await registry.publish(snap)
                 published += 1
     finally:
-        insp.detach()
+        # Flush async sink writes before unwinding.
+        await _async_detach(insp)
 
     return {
         "status": "ok",
         "session_id": insp.session.session_id,
         "published": published,
-        "watched_paths": insp.matched_paths(),
+        "watched_paths": matched,
     }
+
+
+async def _async_detach(insp: Inspector) -> None:
+    """Async-safe detach: remove hooks, then await sink close."""
+    insp._hooks.detach()
+    if insp._sink is not None:
+        with contextlib.suppress(Exception):
+            await insp._sink.close()
 
 
 def run_posthoc(

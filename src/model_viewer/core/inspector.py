@@ -10,7 +10,9 @@ Lifecycle::
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+import asyncio
+import contextlib
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from ..logging import get_logger
@@ -35,15 +37,7 @@ _log = get_logger("model_viewer.core.inspector")
 
 
 def _coerce_sink(sink: Any) -> Sink | None:
-    """Normalize the ``sink=`` argument.
-
-    Accepts:
-        - ``None`` (no-op, builds a Snapshot but does not route it)
-        - a ``Sink`` instance
-        - a list/tuple of ``Sink`` instances (auto-wrapped in SinkRouter)
-        - a string starting with ``ws://`` or ``wss://`` (auto-builds WebSocketSink)
-        - a string ending in ``.ndjson`` (auto-builds NDJsonSink)
-    """
+    """Normalize the ``sink=`` argument."""
     if sink is None:
         return None
 
@@ -67,7 +61,7 @@ def _coerce_sink(sink: Any) -> Sink | None:
     if isinstance(sink, Sink):
         return sink
     if hasattr(sink, "write") and hasattr(sink, "close"):
-        return sink  # duck-typed Sink
+        return sink
     raise TypeError(f"Unsupported sink type: {type(sink)!r}")
 
 
@@ -83,6 +77,11 @@ class Inspector:
         backward: also register full backward hooks (default: False).
         with_histogram: include per-tensor histograms in snapshots (default: True).
         with_preview: include base64 PNG previews of image-shaped tensors.
+
+    Async note: if you're calling ``.step()`` from inside an async function and
+    your sink is async, prefer ``await insp.astep(...)`` to ensure the write
+    completes before the next step. The sync ``.step()`` will still work but
+    schedules the write as a background task (drained on ``detach()``).
     """
 
     def __init__(
@@ -105,15 +104,18 @@ class Inspector:
         self.with_histogram = with_histogram
         self.with_preview = with_preview
 
-        # Per-step accumulators — cleared after each step().
         self._tensors: dict[str, TensorEntry] = {}
         self._attention: dict[str, AttentionEntry] = {}
         self._io_input: dict[str, IOEntry] = {}
         self._io_output: dict[str, IOEntry] = {}
         self._grads: dict[str, GradEntry] = {}
-
-        # Backpressure-drop counter.
         self._dropped = 0
+
+        # Cached at attach() time so they survive detach().
+        self._cached_matched: list[str] = []
+
+        # Pending async writes — awaited on detach() to flush.
+        self._pending: list[asyncio.Task[None]] = []
 
         self._sink = _coerce_sink(sink)
         self._hooks = HookManager(
@@ -135,18 +137,18 @@ class Inspector:
 
     def attach(self) -> Inspector:
         self._hooks.attach()
+        self._cached_matched = list(self._hooks.matched_paths)
         _log.info(
             "Inspector attached: session=%s phase=%s watched=%d",
             self.session.session_id,
             self.phase.value,
-            len(self._hooks.matched_paths),
+            len(self._cached_matched),
         )
         return self
 
     def detach(self) -> None:
         self._hooks.detach()
-        if self._sink is not None:
-            self._sync_close_sink()
+        self._flush_pending_and_close()
         _log.info("Inspector detached: session=%s", self.session.session_id)
 
     # ---- public API ---------------------------------------------------------
@@ -159,11 +161,50 @@ class Inspector:
         io_output: dict[str, Any] | None = None,
         **named_scalars: float,
     ) -> Snapshot:
-        """Build a Snapshot from accumulated hook output and route to the sink.
+        """Build a Snapshot from accumulated hook output and route to the sink (sync).
 
-        Convenience: any keyword args (e.g. ``loss=...``, ``lr=...``) are merged
-        into ``scalars``.
+        See ``astep()`` for the async variant that awaits sink writes.
         """
+        snap = self._build_snapshot(scalars, io_input, io_output, named_scalars)
+        if self._sink is not None:
+            self._sync_route(snap)
+        return snap
+
+    async def astep(
+        self,
+        *,
+        scalars: dict[str, float] | None = None,
+        io_input: dict[str, Any] | None = None,
+        io_output: dict[str, Any] | None = None,
+        **named_scalars: float,
+    ) -> Snapshot:
+        """Async variant of ``step()`` — awaits the sink write."""
+        snap = self._build_snapshot(scalars, io_input, io_output, named_scalars)
+        if self._sink is not None:
+            from ..sinks.base import SinkDropped
+
+            try:
+                await self._sink.write(snap)
+            except SinkDropped:
+                self._dropped += 1
+        return snap
+
+    def matched_paths(self) -> list[str]:
+        """Diagnostic: what module paths did our watchlist actually match?
+
+        Returns the cached list captured at ``attach()``. Survives ``detach()``.
+        """
+        return list(self._cached_matched)
+
+    # ---- internal -----------------------------------------------------------
+
+    def _build_snapshot(
+        self,
+        scalars: dict[str, float] | None,
+        io_input: dict[str, Any] | None,
+        io_output: dict[str, Any] | None,
+        named_scalars: dict[str, float],
+    ) -> Snapshot:
         merged_scalars: dict[str, float] = dict(scalars or {})
         merged_scalars.update(named_scalars)
 
@@ -188,23 +229,13 @@ class Inspector:
             dropped_since_last=self._dropped,
         )
 
-        # Reset accumulators.
         self._tensors.clear()
         self._attention.clear()
         self._io_input.clear()
         self._io_output.clear()
         self._grads.clear()
         self._dropped = 0
-
-        if self._sink is not None:
-            self._sync_route(snap)
         return snap
-
-    def matched_paths(self) -> list[str]:
-        """Diagnostic: what module paths did our watchlist actually match?"""
-        return self._hooks.matched_paths
-
-    # ---- internal -----------------------------------------------------------
 
     def _on_activation(self, path: str, module: Any, inp: Any, out: Any) -> None:
         tensor = _extract_tensor(out)
@@ -221,7 +252,6 @@ class Inspector:
             _log.debug("activation summarize failed for %s: %s", path, exc)
 
     def _on_gradient(self, path: str, module: Any, grad_input: Any, grad_output: Any) -> None:
-        # Aggregate over grad_output (one tensor per output).
         try:
             import torch
 
@@ -240,50 +270,67 @@ class Inspector:
             _log.debug("grad summarize failed for %s: %s", path, exc)
 
     def _sync_route(self, snap: Snapshot) -> None:
-        """Route a snapshot synchronously where possible.
-
-        For async sinks we run a small event loop; sinks that drop on
-        backpressure increment ``self._dropped``.
-        """
-        import asyncio
+        """Route a snapshot. Schedules as a task when inside a running loop."""
+        from ..sinks.base import SinkDropped
 
         async def _go() -> None:
             assert self._sink is not None
             try:
                 await self._sink.write(snap)
-            except _SinkDropped:
+            except SinkDropped:
                 self._dropped += 1
 
         try:
             loop = asyncio.get_event_loop()
-            if loop.is_running():
-                # We are inside an active loop (e.g. user is calling .step() from an
-                # async coroutine). Schedule and continue.
-                asyncio.ensure_future(_go())
-            else:
-                loop.run_until_complete(_go())
         except RuntimeError:
-            asyncio.run(_go())
+            loop = None
 
-    def _sync_close_sink(self) -> None:
-        import asyncio
+        if loop is not None and loop.is_running():
+            task = loop.create_task(_go())
+            self._pending.append(task)
+            return
+
+        # Outside a running loop — run synchronously.
+        try:
+            asyncio.run(_go())
+        except RuntimeError:
+            # In some edge cases (closed loop), fall back to a fresh loop.
+            new_loop = asyncio.new_event_loop()
+            try:
+                new_loop.run_until_complete(_go())
+            finally:
+                new_loop.close()
+
+    def _flush_pending_and_close(self) -> None:
+        """Drain any in-flight sink writes, then close the sink."""
+        if self._sink is None:
+            return
 
         async def _go() -> None:
             assert self._sink is not None
-            await self._sink.close()
+            if self._pending:
+                await asyncio.gather(*self._pending, return_exceptions=True)
+            with contextlib.suppress(Exception):
+                await self._sink.close()
 
         try:
             loop = asyncio.get_event_loop()
-            if loop.is_running():
-                asyncio.ensure_future(_go())
-            else:
-                loop.run_until_complete(_go())
         except RuntimeError:
+            loop = None
+
+        if loop is not None and loop.is_running():
+            # We're inside an active loop — schedule and let the caller drain.
+            loop.create_task(_go())
+            return
+
+        try:
             asyncio.run(_go())
-
-
-class _SinkDropped(Exception):
-    """Sentinel — sinks raise this when they drop on backpressure."""
+        except RuntimeError:
+            new_loop = asyncio.new_event_loop()
+            try:
+                new_loop.run_until_complete(_go())
+            finally:
+                new_loop.close()
 
 
 # ---- helpers ----------------------------------------------------------------
@@ -314,11 +361,7 @@ def _extract_tensor(out: Any) -> Any:
 
 
 def _io_from_tensor(value: Any) -> IOEntry:
-    """Convert an arbitrary I/O value into a Snapshot IOEntry.
-
-    Tensors: small ones get full ``values``; large ones get shape only.
-    Anything else: empty IOEntry with shape ``None``.
-    """
+    """Convert an arbitrary I/O value into a Snapshot IOEntry."""
     try:
         import torch
 
@@ -336,9 +379,6 @@ def _io_from_tensor(value: Any) -> IOEntry:
     return IOEntry()
 
 
-# ---- public attach() convenience -------------------------------------------
-
-
 def attach(
     model: Any,
     watch: Sequence[str] | None = None,
@@ -347,16 +387,7 @@ def attach(
     phase: Phase = Phase.INFER,
     backward: bool = False,
 ) -> Inspector:
-    """Convenience constructor matching the README idiom.
-
-    >>> with mv.attach(model, watch=[...], sink="ws://...") as insp:
-    ...     ...
-    """
+    """Convenience constructor matching the README idiom."""
     if watch is None:
-        # Sensible default: every leaf module. Users should narrow this in real use.
         watch = ["**"]
     return Inspector(model=model, watch=watch, sink=sink, phase=phase, backward=backward)
-
-
-def _all_iterable(xs: Iterable[Any]) -> bool:  # pragma: no cover — helper stub
-    return all(x is not None for x in xs)
