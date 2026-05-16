@@ -1,0 +1,62 @@
+[workspace]
+name = "model-viewer"
+version = "0.1.0"
+description = "Standalone tool to inspect AI model internals during training and inference"
+authors = ["Koen van Gorkom <kvgorkom@smart-robotics.nl>"]
+channels = ["conda-forge"]
+platforms = ["linux-64"]
+
+[dependencies]
+python = ">=3.10,<3.13"
+pip = "*"
+nodejs = ">=20"
+
+[pypi-dependencies]
+model-viewer = { path = ".", editable = true }
+fastapi = ">=0.110"
+uvicorn = { version = ">=0.27", extras = ["standard"] }
+pydantic = ">=2.6"
+zarr = ">=3.0"
+safetensors = ">=0.4"
+numpy = ">=1.24"
+pillow = ">=10"
+
+[feature.dev.dependencies]
+pytest = "*"
+ruff = "*"
+hatchling = "*"
+
+[feature.dev.pypi-dependencies]
+pytest-asyncio = "*"
+httpx = "*"
+websockets = "*"
+torch = ">=2.1"
+
+# ---------------------------------------------------------------------------
+# Note on the `lerobot` extra
+# ---------------------------------------------------------------------------
+# `model-viewer[lerobot]` is declared in pyproject.toml as a pip-installable
+# extra (pins lerobot==0.5.1[smolvla], same as ~/workspaces/spinouts/lerobot_isaac_deploy).
+# It is intentionally NOT exposed as a pixi environment here because lerobot
+# 0.5.1's tight setuptools<81 and packaging<26 pins conflict with the current
+# conda-forge baseline. Users who want it should:
+#
+#   pixi install                                # core env
+#   pixi run pip install "model-viewer[lerobot]"  # adds lerobot to the env
+#
+# v1's SmolVLA connector is validated against a fake fixture (tests/conftest.py:
+# fake_smolvla) so this gap does not block CI.
+
+[environments]
+default = ["dev"]
+
+[tasks]
+test = "pytest -q tests/"
+lint = "ruff check src/ tests/"
+fmt = "ruff format src/ tests/"
+build-web = "bash scripts/build_web.sh"
+dev-web = "bash scripts/dev_web.sh"
+serve = "model-viewer serve"
+posthoc = "model-viewer posthoc"
+replay = "model-viewer replay"
+build = "python -m hatchling build"

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>model-viewer</title>
+<link rel="stylesheet" href="/static/app.css" />
+</head>
+<body>
+<header>
+  <h1>model-viewer</h1>
+  <span id="connection-badge" class="badge">connecting…</span>
+  <span id="dropped-badge" class="badge muted" title="snapshots dropped due to backpressure">dropped: 0</span>
+  <span id="session-pill" class="pill">session: —</span>
+  <span id="step-pill" class="pill">step: —</span>
+  <span id="phase-pill" class="pill">phase: —</span>
+</header>
+
+<main>
+  <section id="model-tree-pane">
+    <h2>Model tree</h2>
+    <ul id="model-tree"><li class="muted">waiting for first snapshot…</li></ul>
+  </section>
+
+  <section id="center-pane">
+    <h2>Layer: <span id="active-layer-name">(none)</span></h2>
+    <div id="layer-detail">
+      <div id="histogram" class="plot"></div>
+      <div id="preview" class="preview">
+        <p class="muted">No preview available for this snapshot.</p>
+      </div>
+      <div id="attention" class="plot"></div>
+    </div>
+    <h3>Timeline</h3>
+    <div id="timeline" class="plot"></div>
+  </section>
+
+  <aside id="right-pane">
+    <h2>Scalars</h2>
+    <div id="scalars" class="plot"></div>
+    <h2>I/O</h2>
+    <div id="io-input"><h3>Input</h3><p class="muted">—</p></div>
+    <div id="io-output"><h3>Output</h3><p class="muted">—</p></div>
+  </aside>
+</main>
+
+<footer>
+  <code>model-viewer</code> · <a href="https://github.com/kvgork/model-viewer">repo</a> · <span id="ws-url"></span>
+</footer>
+
+<script src="https://cdn.plot.ly/plotly-2.27.0.min.js" charset="utf-8"></script>
+<script src="/static/app.js" type="module"></script>
+</body>
+</html>
